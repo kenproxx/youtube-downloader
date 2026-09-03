@@ -1,0 +1,25 @@
+THIRD PARTY COMPONENTS
+
+This project integrates or bundles third-party software when build.bat runs.
+
+1. yt-dlp
+   https://github.com/yt-dlp/yt-dlp
+
+2. yt-dlp-ejs
+   Installed through yt-dlp's recommended Python dependencies.
+
+3. FFmpeg / FFprobe
+   Build source:
+   https://github.com/yt-dlp/FFmpeg-Builds
+
+4. Deno
+   https://github.com/denoland/deno
+
+Review each upstream project's current license before redistribution.
+This file is informational and is not legal advice.
+
+
+5. aria2
+   Project: https://github.com/aria2/aria2
+   The Windows x64 aria2c binary is downloaded from the official aria2 releases
+   during build. Review the upstream project's current license before redistribution.
