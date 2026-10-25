@@ -49,6 +49,28 @@ class ConnectionPolicyTests(unittest.TestCase):
         self.assertEqual((requested,effective), (2,1))
         self.assertEqual(actual[1:5], ['-x','1','-s','1'])
 
+    def test_progress_is_delivered_before_process_exit(self):
+        # A missed CR/LF leaves the watchdog blind during long healthy transfers.
+        parsed = []
+        first = b"[#abc 1MiB/8MiB(12%) CN:8 DL:1MiB ETA:7s]"
+        owner = self
+
+        class ProgressStream(io.BytesIO):
+            def read(self, size=-1):
+                if self.tell() == len(first) + 1:
+                    owner.assertEqual(parsed, [first.decode()])
+                return super().read(size)
+
+        for newline in (b"\r", b"\n"):
+            parsed.clear()
+            app = Mock()
+            app._parse_aria2_progress_line.side_effect = lambda line: parsed.append(line) or True
+            process = Mock(stdout=ProgressStream(first + newline + b"finished\n"))
+            process.poll.return_value = 0
+            process.wait.return_value = 0
+            with patch.object(main.subprocess, 'Popen', return_value=process):
+                main.DownloaderApp._run_aria2_process_with_progress(app, ['aria2c','-x8','-s8','--','https://example.test/video'], {'url':'https://example.test/video'})
+
     def test_launch_uses_effective_limit_and_translated_log(self):
         for language in ('en','vi'):
             app = Mock()

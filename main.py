@@ -2832,7 +2832,7 @@ class DownloaderApp(tk.Tk):
                     time.sleep(0.01)
                     continue
 
-                if chunk in (b"\\r", b"\\n"):
+                if chunk in (b"\r", b"\n"):
                     if current:
                         line = current.decode(
                             "utf-8",
@@ -2865,7 +2865,7 @@ class DownloaderApp(tk.Tk):
             if process.stdout:
                 process.stdout.close()
 
-        output = "\\n".join(output_fragments[-80:])
+        output = "\n".join(output_fragments[-80:])
         return output, output, returncode
 
     def _progress_hook(self, data):
