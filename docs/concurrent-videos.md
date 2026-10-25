@@ -1,6 +1,6 @@
 # Tải đồng thời 1–8 video
 
-Người dùng yêu cầu giới hạn 1–8 video và cho phép tự quyết, triển khai trực tiếp. Chọn ThreadPoolExecutor vì tải chủ yếu chờ mạng và cần dùng lại pipeline yt-dlp/aria2 hiện có. Tính năng nằm trên branch `feat/concurrent-videos`; bản tối ưu aria2 trước đó đã được merge cục bộ vào `master` ở commit `c8acf94`.
+Người dùng yêu cầu giới hạn 1–8 video và cho phép tự quyết, triển khai trực tiếp. Chọn ThreadPoolExecutor vì tải chủ yếu chờ mạng và cần dùng lại pipeline yt-dlp/aria2 hiện có. Tính năng được phát triển trên branch `feat/concurrent-videos`, sau đó merge vào `master` cục bộ. Bản tối ưu aria2 trước đó đã được merge cục bộ vào `master` ở commit `c8acf94`.
 
 ## Cấu trúc
 
@@ -35,3 +35,15 @@ APPDATA=/tmp/ytd-parallel-settings DISPLAY=:99 python tests/gui_batch_smoke.py 2
 Unit/integration tests bao phủ mọi giới hạn 1–8, giới hạn không hợp lệ, Pause/Stop, bỏ hàng đã xóa, lỗi một video, dừng cấp việc khi lỗi nghiêm trọng, private archive/watchdog, định tuyến runner, bản sao cookie, process mới trong Pause và cleanup khi đóng app. Các kiểm thử download policy/Range/fallback trước đó vẫn được giữ.
 
 Chưa build bản Windows exe hoặc xác minh tải YouTube thật trong thay đổi này. Mô phỏng cục bộ chứng minh tính đồng thời và tính toàn vẹn, không chứng minh mức tăng tốc trên CDN thực.
+
+## Rà soát và hoàn tất
+
+Review độc lập phát hiện ba lỗi quan trọng; đã sửa trong một lượt với regression tests thất bại trước khi sửa rồi đạt sau khi sửa:
+
+1. Lỗi nghiêm trọng trong lúc Pause có thể chờ vô hạn một FFmpeg đang suspended: resume các child tại ranh giới dừng do lỗi trước khi chờ executor. `test_fatal_error_resumes_paused_children_before_waiting_for_workers` kiểm tra coordinator thoát được mà không cần tác động ngoài.
+2. Process mới và bộ quét Pause có thể cùng suspend một PID, gây lệch suspend count trên Windows: cả hai dùng cùng batch_lock và kiểm tra tập PID trước khi suspend; resume lấy và xóa tập đó dưới lock. `test_each_process_is_suspended_only_once_per_pause` kiểm tra cả hai thứ tự đăng ký/quét.
+3. Cờ chạy được xóa trước callback hoàn tất GUI, cho phép Return khởi động lô mới rồi bị callback lô cũ thay đổi controls: giữ cờ đến khi Tk xử lý hoàn tất, đồng thời xóa buffer tiến độ cũ lúc bắt đầu. Controller test và `test_start_clears_the_previous_batchs_buffered_progress` xác nhận hai ranh giới này.
+
+Sau sửa: 31/31 unit/integration tests đạt; chạy lại đầy đủ GUI smoke với peak 8, 2, 1 và trường hợp trùng tên đều đạt, kèm smoke GUI/runtime ban đầu. Không có góp ý nhỏ bị hoãn trong review tính năng này. Các bản sửa sau review được xác minh bằng regression tests và toàn suite, không yêu cầu lượt review độc lập thứ hai.
+
+Phần review không xác minh YouTube/CDN thật, browser-cookie extraction trên Windows hay bản đóng gói exe. Những phần đó vẫn cần kiểm tra trên môi trường phát hành. Mã nguồn và bản sửa được merge vào master cục bộ theo lựa chọn tích hợp của người dùng; không push lên GitHub.

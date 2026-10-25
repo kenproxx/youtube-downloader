@@ -1963,26 +1963,25 @@ class DownloaderApp(tk.Tk):
             return dict(self.active_config)
 
     def _suspend_download_children(self):
-        """Suspend aria2c/ffmpeg child processes when Pause is pressed."""
+        """Suspend each child once; Windows suspend counts are not idempotent."""
         targets = {"aria2c.exe", "aria2c", "ffmpeg.exe", "ffmpeg"}
-        suspended = set()
         try:
-            current = psutil.Process(os.getpid())
-            for child in current.children(recursive=True):
+            children = psutil.Process(os.getpid()).children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return
+        with self.batch_lock:
+            for child in children:
                 try:
-                    if child.name().lower() in targets:
+                    if child.name().lower() in targets and child.pid not in self.suspended_child_pids:
                         child.suspend()
-                        suspended.add(child.pid)
+                        self.suspended_child_pids.add(child.pid)
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     pass
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            pass
-
-        self.suspended_child_pids.update(suspended)
 
     def _resume_download_children(self):
-        pids = list(self.suspended_child_pids)
-        self.suspended_child_pids.clear()
+        with self.batch_lock:
+            pids = list(self.suspended_child_pids)
+            self.suspended_child_pids.clear()
         for pid in pids:
             try:
                 psutil.Process(pid).resume()
@@ -2521,6 +2520,11 @@ class DownloaderApp(tk.Tk):
         self._set_config_enabled(False)
         self._set_pause_enabled(True)
         self.pause_btn.configure(text=self.tr("pause"))
+
+        with self.ui_state_lock:
+            self.pending_progress_ui = None
+            self.pending_current_video_text = None
+            self.pending_status_text = None
 
         self.progress_var.set(0)
         self.progress_text.configure(text="0%")
@@ -4038,6 +4042,9 @@ class DownloaderApp(tk.Tk):
     def _finish_parallel_batch(self, counts, stop_reason):
         if self.closing:
             return
+        self.is_downloading = False
+        self.is_paused = False
+        self.download_gate.set()
         self._set_download_buttons(True)
         self._set_config_enabled(True)
         self._set_pause_enabled(False)
@@ -4103,6 +4110,7 @@ class DownloaderApp(tk.Tk):
                     stop_code = ("stopped_cookie" if self._looks_like_cookie_error(error) or isinstance(error, BrowserCookieError)
                                  else "stopped_reload" if self._looks_like_page_reload(error) else "stopped_antibot")
                     self.batch_stop_event.set()
+                    self._resume_download_children()
                     self._cancel_parallel_transfers()
                 if isinstance(error, DownloadCancelled) or (self.batch_stop_event.is_set() and not fatal):
                     self._queue_update(index, state="not_run", reason=stop_reason, reason_code=stop_code)
@@ -4127,9 +4135,6 @@ class DownloaderApp(tk.Tk):
                     if self._parallel_job_eligible(index):
                         self._queue_update(index, state="not_run", reason=stop_reason, reason_code=stop_code)
             self._resume_download_children()
-            self.is_downloading = False
-            self.is_paused = False
-            self.download_gate.set()
             self._queue_ui_action(self._finish_parallel_batch, counts, stop_reason)
 
     def _download_worker(self, active_indices):

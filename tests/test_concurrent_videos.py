@@ -152,6 +152,29 @@ class IsolationTests(unittest.TestCase):
             child.return_value.suspend.assert_called_once()
         self.assertIn(123,app.suspended_child_pids)
 
+    def test_each_process_is_suspended_only_once_per_pause(self):
+        from unittest.mock import patch
+        import os
+        for register_first in (False,True):
+            app=SimpleNamespace(batch_lock=threading.Lock(), batch_stop_event=threading.Event(),
+                                is_paused=True,suspended_child_pids=set())
+            child=Mock(pid=123)
+            child.name.return_value='aria2c'
+            parent=Mock()
+            parent.children.return_value=[child]
+            transfer=VideoTransfer(app,0,main.DownloaderApp)
+            with patch.object(main.psutil,'Process',side_effect=lambda pid:child if pid==123 else parent):
+                if register_first:
+                    transfer._register_aria2_process(Mock(pid=123))
+                main.DownloaderApp._suspend_download_children(app)
+                if not register_first:
+                    transfer._register_aria2_process(Mock(pid=123))
+                main.DownloaderApp._suspend_download_children(app)
+                child.suspend.assert_called_once()
+                main.DownloaderApp._resume_download_children(app)
+                child.resume.assert_called_once()
+            self.assertEqual(app.suspended_child_pids,set())
+
     def test_close_cleanup_targets_only_download_tools(self):
         from unittest.mock import patch
         self.assertTrue(hasattr(main.DownloaderApp,'_terminate_download_children'))
@@ -179,11 +202,73 @@ class IsolationTests(unittest.TestCase):
 
 
 class BatchControllerTests(unittest.TestCase):
+    def test_start_clears_the_previous_batchs_buffered_progress(self):
+        from unittest.mock import patch
+        app=Mock()
+        app.is_downloading=False
+        app._validate_ui_config.return_value=True
+        app._prepare_queue.return_value=[]
+        app.batch_stop_event=threading.Event()
+        app.ui_state_lock=threading.Lock()
+        app.aria2_watchdog_token=0
+        app.suspended_child_pids=set()
+        app.pending_progress_ui={'percent':100,'text':'previous batch complete'}
+        app.pending_current_video_text='old title'
+        app.pending_status_text='old status'
+        with patch.object(main.threading,'Thread'):
+            main.DownloaderApp._start_download(app,['new-url'])
+        self.assertIsNone(app.pending_progress_ui)
+        self.assertIsNone(app.pending_current_video_text)
+        self.assertIsNone(app.pending_status_text)
+
+    def test_fatal_error_resumes_paused_children_before_waiting_for_workers(self):
+        from unittest.mock import patch
+        from yt_dlp.utils import DownloadError
+        app=Mock()
+        app.queue_lock=threading.Lock(); app.batch_lock=threading.Lock()
+        app.batch_stop_event=threading.Event(); app.download_gate=threading.Event(); app.download_gate.set()
+        app.queue_items=[{'url':str(i),'state':'pending'} for i in range(3)]
+        app.active_transfers={}; app.output_locks={}
+        app._get_active_config.return_value={'simultaneous_videos':2,'folder':'/tmp','quality':'Best','container':'mp4','auth_browser':'none','cookie_file':'','connections':1}
+        app._parallel_job_eligible.side_effect=lambda i:app.queue_items[i]['state'] in {'pending','extracting','downloading'}
+        app._queue_update.side_effect=lambda i,**kw:app.queue_items[i].update(kw)
+        app._looks_like_antibot.side_effect=main.DownloaderApp._looks_like_antibot
+        app._looks_like_cookie_error.return_value=False
+        app._looks_like_page_reload.return_value=False
+        app._friendly_error.side_effect=str
+        released=threading.Event()
+        both=threading.Barrier(2)
+        app._resume_download_children.side_effect=released.set
+        class Transfer:
+            def __init__(self,app,index,engine):
+                self.index=index; self.job_download_archive=set(); self.current_runtime_skip_state=None
+            def _wait_if_paused(self):
+                pass
+            def _download_url(self,*args):
+                both.wait(timeout=2)
+                if self.index==0:
+                    app.download_gate.clear()
+                    raise DownloadError("Sign in to confirm you're not a bot")
+                released.wait(3)  # Like a suspended FFmpeg process being waited on.
+                self.job_download_archive.add('one')
+            def close(self):
+                pass
+        with patch.object(main,'VideoTransfer',Transfer), patch.object(main.random,'randint',return_value=0):
+            thread=threading.Thread(target=main.DownloaderApp._parallel_download_worker,args=(app,[0,1,2]))
+            thread.start()
+            try:
+                thread.join(1)
+                self.assertFalse(thread.is_alive(),'coordinator deadlocked waiting for suspended child')
+                self.assertEqual(app.queue_items[2]['state'],'not_run')
+            finally:
+                released.set(); app.download_gate.set(); thread.join(4)
+
     def test_controller_bounds_transfers_and_accounts_for_each_result(self):
         self.assertTrue(hasattr(main.DownloaderApp,'_parallel_download_worker'), 'batch controller is missing')
         from unittest.mock import patch
         app = Mock()
         app.queue_lock = threading.Lock(); app.batch_lock = threading.Lock()
+        app.is_downloading=True; app.closing=False
         app.batch_stop_event = threading.Event(); app.download_gate = threading.Event(); app.download_gate.set()
         app.queue_items = [{'url':str(i),'state':'pending','title':str(i)} for i in range(6)]
         app.active_transfers = {}; app.output_locks = {}; app.batch_completed = 0
@@ -218,8 +303,13 @@ class BatchControllerTests(unittest.TestCase):
             main.DownloaderApp._parallel_download_worker(app,list(range(6)))
         self.assertEqual(peak,2)
         self.assertEqual([q['state'] for q in app.queue_items],['done','done','error','done','done','done'])
-        self.assertFalse(app.is_downloading)
+        self.assertTrue(app.is_downloading, 'guard released before Tk finished resetting controls')
         self.assertEqual(app.active_transfers,{})
+        counts=app._queue_ui_action.call_args.args[1]
+        reason=app._queue_ui_action.call_args.args[2]
+        with patch.object(main.messagebox,'showwarning'):
+            main.DownloaderApp._finish_parallel_batch(app,counts,reason)
+        self.assertFalse(app.is_downloading)
 
 
 if __name__ == "__main__":

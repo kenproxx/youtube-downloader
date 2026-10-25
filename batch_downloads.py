@@ -147,7 +147,7 @@ class VideoTransfer:
             try:
                 if self.app.batch_stop_event.is_set():
                     process.kill()
-                elif self.app.is_paused:
+                elif self.app.is_paused and process.pid not in self.app.suspended_child_pids:
                     psutil.Process(process.pid).suspend()
                     self.app.suspended_child_pids.add(process.pid)
             except (OSError, psutil.NoSuchProcess, psutil.AccessDenied):
