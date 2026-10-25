@@ -285,6 +285,30 @@ Title prefetch is metadata-only. If a title cannot be resolved in advance, the
 row keeps the prefetch error detail and the normal download path is still
 allowed to try that video.
 
+## Simultaneous video downloads
+
+In **Multiple videos**, choose **Simultaneous videos** from **1 to 8** before
+starting a batch. The default is **1**, and the app remembers the selection.
+This setting controls how many videos are processed together; **Parallel
+connections** still controls connections/fragments within each video.
+
+Each video has its own yt-dlp session, progress estimator, archive and aria2
+watchdog. Queue rows show each video's state and progress; the main Progress
+section shows batch completion and combined transfer speed. **Pause/Resume**
+applies to every active video. The simultaneous-video limit stays locked until
+the batch ends; other allowed settings changes while paused apply to upcoming
+videos.
+
+Waiting rows can be removed; active rows are protected. Different videos whose
+sanitized output names collide are serialized to avoid writing the same file.
+An ordinary video error does not stop the others. Authentication, anti-bot or
+persistent player errors stop new jobs and cancel active transfers at their next
+cancellation check; aria2 processes are stopped immediately. A freed worker waits
+5–10 seconds before starting another video, without blocking the other workers.
+Each session uses a private temporary copy of a selected cookies.txt file.
+
+See [implementation and validation](docs/concurrent-videos.md).
+
 ## Batch downloads
 
 In the **Multiple videos** tab, any of the following formats are accepted.

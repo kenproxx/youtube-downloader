@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 import yt_dlp
+from batch_downloads import DownloadCancelled, VideoTransfer, run_download_pool
 from yt_dlp.downloader.external import Aria2cFD
 from yt_dlp.utils import DownloadError
 
@@ -101,6 +102,9 @@ _ORIGINAL_ARIA2_CALL_PROCESS = Aria2cFD._call_process
 
 
 def _patched_aria2_call_process(fd_self, cmd, info_dict):
+    runner = getattr(getattr(fd_self, "ydl", None), "params", {}).get("_aria2_runner")
+    if runner is not None:
+        return runner(cmd, info_dict)
     app = _ACTIVE_DOWNLOADER_APP
     if app is None:
         return _ORIGINAL_ARIA2_CALL_PROCESS(fd_self, cmd, info_dict)
@@ -122,15 +126,22 @@ DEFAULT_SETTINGS = {
     "auth_browser": "none",
     "cookie_file": "",
     "connections": "8",
+    "simultaneous_videos": "1",
 }
 
 QUALITY_VALUES = ["360", "480", "720", "1080", "1440", "2160", "Best"]
 
 CONTAINER_VALUES = ["MP4", "MKV", "WEBM"]
 CONNECTION_VALUES = ["1", "2", "4", "8", "16"]
+SIMULTANEOUS_VALUES = [str(value) for value in range(1, 9)]
 
 TRANSLATIONS = {
     "vi": {
+        "simultaneous_videos": 'Video đồng thời:',
+        "simultaneous_hint": 'Số video tải cùng lúc, khác với số kết nối mỗi video.',
+        "parallel_batch_status": 'Đang xử lý {active} video | Đã xử lý {completed}/{total}',
+        "parallel_batch_title": 'Đang xử lý đồng thời: {active} video',
+        "parallel_batch_stopped": 'Đã dừng hàng đợi: {reason}',
         "aria2_connections_adjusted": "Điều chỉnh kết nối theo kích thước file: {requested} → {effective}.",
         "window_title": "YouTube Downloader",
         "config": "Cấu hình",
@@ -373,6 +384,11 @@ TRANSLATIONS = {
         ),
     },
     "en": {
+        "simultaneous_videos": 'Simultaneous videos:',
+        "simultaneous_hint": 'Videos downloading together, separate from connections per video.',
+        "parallel_batch_status": 'Processing {active} videos | Finished {completed}/{total}',
+        "parallel_batch_title": 'Processing simultaneously: {active} videos',
+        "parallel_batch_stopped": 'Batch stopped: {reason}',
         "aria2_connections_adjusted": "Connections adjusted for file size: {requested} → {effective}.",
         "window_title": "YouTube Downloader",
         "config": "Settings",
@@ -897,12 +913,25 @@ class DownloaderApp(tk.Tk):
         if self.connections_var.get() not in CONNECTION_VALUES:
             self.connections_var.set("8")
 
+        self.simultaneous_var = tk.StringVar(value=str(self.settings.get("simultaneous_videos", "1")))
+        if self.simultaneous_var.get() not in SIMULTANEOUS_VALUES:
+            self.simultaneous_var.set("1")
+
         (
             self.ffmpeg_path,
             self.ffprobe_path,
             self.deno_path,
             self.aria2c_path,
         ) = runtime_paths()
+
+        self.batch_lock = threading.Lock()
+        self.batch_stop_event = threading.Event()
+        self.active_transfers = {}
+        self.output_locks = {}
+        self.batch_completed = 0
+        self.batch_total = 0
+        self.pending_ui_actions = deque()
+        self.closing = False
 
         self.is_downloading = False
         self.is_paused = False
@@ -964,6 +993,7 @@ class DownloaderApp(tk.Tk):
         self.auth_var.trace_add("write", self._on_auth_display_changed)
         self.cookie_file_var.trace_add("write", self._schedule_save)
         self.connections_var.trace_add("write", self._schedule_save)
+        self.simultaneous_var.trace_add("write", self._schedule_save)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Configure>", self._on_window_configure)
@@ -1166,6 +1196,16 @@ class DownloaderApp(tk.Tk):
             state="disabled",
         )
         self.single_btn.pack(anchor="e")
+
+        batch_options = ttk.Frame(self.multi_tab)
+        batch_options.pack(fill="x", pady=(0, 8))
+        self.simultaneous_label = ttk.Label(batch_options, text=self.tr("simultaneous_videos"))
+        self.simultaneous_label.pack(side="left")
+        self.simultaneous_box = ttk.Combobox(batch_options, textvariable=self.simultaneous_var,
+                                            values=SIMULTANEOUS_VALUES, state="readonly", width=4)
+        self.simultaneous_box.pack(side="left", padx=8)
+        self.simultaneous_hint = ttk.Label(self.multi_tab, text=self.tr("simultaneous_hint"), wraplength=600)
+        self.simultaneous_hint.pack(anchor="w", pady=(0, 6))
 
         self.multi_hint_label = ttk.Label(
             self.multi_tab,
@@ -1532,6 +1572,7 @@ class DownloaderApp(tk.Tk):
         self.settings["auth_browser"] = self.auth_browser
         self.settings["cookie_file"] = self.cookie_file_var.get().strip()
         self.settings["connections"] = self.connections_var.get()
+        self.settings["simultaneous_videos"] = self.simultaneous_var.get()
         self._save_settings()
         self._refresh_language()
 
@@ -1541,6 +1582,8 @@ class DownloaderApp(tk.Tk):
         self.config_frame.configure(text=self.tr("config"))
         self.quality_label.configure(text=self.tr("quality"))
         self.container_label.configure(text=self.tr("file_ext"))
+        self.simultaneous_label.configure(text=self.tr("simultaneous_videos"))
+        self.simultaneous_hint.configure(text=self.tr("simultaneous_hint"))
         self.connections_label.configure(text=self.tr("connections"))
         self.connections_hint_label.configure(text=self.tr("connections_hint"))
         self.folder_label.configure(text=self.tr("download_folder"))
@@ -1651,6 +1694,7 @@ class DownloaderApp(tk.Tk):
         self.settings["auth_browser"] = self.auth_browser
         self.settings["cookie_file"] = self.cookie_file_var.get().strip()
         self.settings["connections"] = self.connections_var.get()
+        self.settings["simultaneous_videos"] = self.simultaneous_var.get()
 
         try:
             save_settings(self.settings)
@@ -1660,6 +1704,13 @@ class DownloaderApp(tk.Tk):
     def _on_close(self):
         global _ACTIVE_DOWNLOADER_APP
         _ACTIVE_DOWNLOADER_APP = None
+        self.closing = True
+        self.batch_stop_event.set()
+        self.download_gate.set()
+        self._resume_download_children()
+        self._cancel_parallel_transfers()
+        if self.is_downloading:
+            self._terminate_download_children()
         self.ui_refresh_running = False
         self._save_settings()
         self.destroy()
@@ -1753,6 +1804,8 @@ class DownloaderApp(tk.Tk):
             return
 
         with self.ui_state_lock:
+            actions = list(self.pending_ui_actions)
+            self.pending_ui_actions.clear()
             status_text = self.pending_status_text
             self.pending_status_text = None
 
@@ -1813,6 +1866,8 @@ class DownloaderApp(tk.Tk):
 
             if logs:
                 self._append_log_batch(logs)
+            for callback, args in actions:
+                callback(*args)
 
         finally:
             if self.ui_refresh_running:
@@ -1829,6 +1884,7 @@ class DownloaderApp(tk.Tk):
 
     def _set_config_enabled(self, enabled):
         """Enable settings normally and while paused; lock them while transferring."""
+        self.simultaneous_box.configure(state="readonly" if enabled and not self.is_downloading else "disabled")
         self.config_editable = enabled
         if enabled:
             self.quality_box.configure(state="readonly")
@@ -1857,6 +1913,7 @@ class DownloaderApp(tk.Tk):
             "auth_browser": self.auth_browser,
             "cookie_file": self.cookie_file_var.get().strip(),
             "connections": int(self.connections_var.get()),
+            "simultaneous_videos": int(self.simultaneous_var.get()) if self.simultaneous_var.get() in SIMULTANEOUS_VALUES else 1,
         }
 
     def _validate_ui_config(self, config):
@@ -1946,6 +2003,7 @@ class DownloaderApp(tk.Tk):
             self._set_config_enabled(False)
 
             self.is_paused = False
+            self._set_parallel_pause_state(False)
             self._reset_speed_estimator()
             if self.current_queue_index is not None:
                 self._queue_update(
@@ -1960,6 +2018,7 @@ class DownloaderApp(tk.Tk):
             self.log(self.tr("resume_settings"))
         else:
             self.is_paused = True
+            self._set_parallel_pause_state(True)
             self._reset_speed_estimator()
             if self.current_queue_index is not None:
                 self._queue_update(
@@ -2351,6 +2410,9 @@ class DownloaderApp(tk.Tk):
                 item = self.queue_items[queue_index]
                 if item.get("removed"):
                     continue
+                if self.is_downloading and item.get("state") in {"extracting", "downloading", "processing", "paused"}:
+                    blocked_current = True
+                    continue
 
                 item["removed"] = True
                 changed_indices.append(queue_index)
@@ -2442,6 +2504,8 @@ class DownloaderApp(tk.Tk):
         active_indices = self._prepare_queue(urls)
         self.notebook.select(self.queue_tab)
 
+        self.batch_stop_event.clear()
+        self.output_locks = {}
         self.is_downloading = True
         self.is_paused = False
         self.job_download_archive = set()
@@ -2819,6 +2883,10 @@ class DownloaderApp(tk.Tk):
             creationflags=creationflags,
         )
 
+        register = getattr(self, "_register_aria2_process", None)
+        if register is not None:
+            register(process)
+
         output_fragments = []
         current = bytearray()
 
@@ -3180,7 +3248,10 @@ class DownloaderApp(tk.Tk):
                     return
                 if not self.aria2_active or self.aria2_received_data:
                     return
-                self._wait_if_paused()
+                try:
+                    self._wait_if_paused()
+                except DownloadCancelled:
+                    return
                 time.sleep(0.1)
 
             if token != self.aria2_watchdog_token:
@@ -3845,6 +3916,8 @@ class DownloaderApp(tk.Tk):
                 future_to_index[future] = queue_index
 
             for future in as_completed(future_to_index):
+                if self.batch_stop_event.is_set():
+                    return
                 self._wait_if_paused()
 
                 queue_index = future_to_index[future]
@@ -3905,364 +3978,164 @@ class DownloaderApp(tk.Tk):
         self._download_worker(active_indices)
 
 
-    def _download_worker(self, active_indices):
-        successes = 0
-        failures = 0
+    def _queue_ui_action(self, callback, *args):
+        with self.ui_state_lock:
+            self.pending_ui_actions.append((callback, args))
 
+    def _parallel_job_eligible(self, index):
         with self.queue_lock:
-            skipped = sum(
-                1
-                for item in self.queue_items
-                if item.get("state")
-                in {"skip_duplicate", "skip_existing"}
-            )
+            return (0 <= index < len(self.queue_items)
+                    and not self.queue_items[index].get("removed")
+                    and self.queue_items[index].get("state") not in
+                    {"skip_duplicate", "skip_existing", "done", "error", "not_run"})
 
-        stopped_for_antibot = False
-        stopped_for_cookie_error = False
-        stopped_for_page_reload = False
+    def _terminate_download_children(self):
+        targets = {"aria2c", "aria2c.exe", "ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe", "deno", "deno.exe"}
+        try:
+            children = psutil.Process(os.getpid()).children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            return
+        for child in children:
+            try:
+                if child.name().lower() in targets:
+                    child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+    def _cancel_parallel_transfers(self):
+        with self.batch_lock:
+            transfers = list(self.active_transfers.values())
+        for transfer in transfers:
+            transfer._kill_aria2_processes()
+
+    def _set_parallel_pause_state(self, paused):
+        with self.batch_lock:
+            transfers = list(self.active_transfers.items())
+        for index, transfer in transfers:
+            transfer._reset_speed_estimator()
+            with self.queue_lock:
+                state = self.queue_items[index].get("state")
+            if paused and state in {"extracting", "downloading"}:
+                transfer.pause_state = state
+                self._queue_update(index, state="paused")
+            elif not paused and state == "paused":
+                self._queue_update(index, state=getattr(transfer, "pause_state", "downloading"))
+
+    def _update_parallel_progress(self):
+        if self.is_paused or self.closing:
+            return
+        with self.batch_lock:
+            active = len(self.active_transfers)
+            completed = self.batch_completed
+            total = self.batch_total
+            progress = sum(t.percent / 100 for t in self.active_transfers.values())
+            speed = sum(t.speed for t in self.active_transfers.values())
+        self.set_status(self.tr("parallel_batch_status", active=active, completed=completed, total=total))
+        self._set_current_video_text(self.tr("parallel_batch_title", active=active))
+        self._set_progress_ui(percent=100 * (completed + progress) / max(1, total),
+                              text=self._human_bytes(speed) + "/s")
+
+    def _finish_parallel_batch(self, counts, stop_reason):
+        if self.closing:
+            return
+        self._set_download_buttons(True)
+        self._set_config_enabled(True)
+        self._set_pause_enabled(False)
+        self.pause_btn.configure(text=self.tr("pause"))
+        self._update_queue_summary()
+        self._set_current_video_text(self.tr("current_video_none"))
+        if stop_reason:
+            self.set_status(self.tr("parallel_batch_stopped", reason=stop_reason))
+            messagebox.showwarning(self.tr("complete_title"), stop_reason)
+        else:
+            text = self.tr("batch_done", success=counts["done"], failed=counts["error"], skipped=counts["skipped"])
+            self.set_status(text)
+            self._set_progress_ui(percent=100, text=text)
+            popup = messagebox.showwarning if counts["error"] else messagebox.showinfo
+            popup(self.tr("complete_title"), text)
+
+    def _parallel_download_worker(self, active_indices):
+        limit = self._get_active_config().get("simultaneous_videos", 1)
+        counts = {"done": 0, "error": 0, "skipped": 0}
+        stop_reason = ""
+        stop_code = "stopped_antibot"
+        with self.queue_lock:
+            counts["skipped"] = sum(q.get("state") in {"skip_duplicate", "skip_existing"} for q in self.queue_items)
+        self.batch_completed = 0
+        self.batch_total = sum(self._parallel_job_eligible(i) for i in active_indices)
+
+        def job(index):
+            with self.queue_lock:
+                item = self.queue_items[index]
+                if item.get("removed"):
+                    return None
+                item["state"] = "extracting"
+                url = item["url"]
+            transfer = VideoTransfer(self, index, DownloaderApp)
+            with self.batch_lock:
+                self.active_transfers[index] = transfer
+            self._queue_update(index, state="extracting", reason="", reason_code="")
+            self._update_parallel_progress()
+            config = self._get_active_config()
+            transfer.folder, transfer.container = config["folder"], config["container"]
+            try:
+                transfer._wait_if_paused()
+                transfer._download_url(url, config["folder"], config["quality"], config["container"],
+                                       config["auth_browser"], config["cookie_file"], config["connections"])
+                state = transfer.current_runtime_skip_state
+                if state:
+                    return state, transfer.current_runtime_skip_reason
+                return ("done", "") if transfer.job_download_archive else ("skip_existing", "")
+            finally:
+                transfer.close()
+                with self.batch_lock:
+                    self.active_transfers.pop(index, None)
+
+        def result(index, value, error):
+            nonlocal stop_reason, stop_code
+            if value is None and error is None:
+                return
+            if error is not None:
+                fatal = (self._looks_like_antibot(error) or self._looks_like_cookie_error(error)
+                         or self._looks_like_page_reload(error) or isinstance(error, BrowserCookieError))
+                if fatal and not stop_reason:
+                    stop_reason = self._friendly_error(error)
+                    stop_code = ("stopped_cookie" if self._looks_like_cookie_error(error) or isinstance(error, BrowserCookieError)
+                                 else "stopped_reload" if self._looks_like_page_reload(error) else "stopped_antibot")
+                    self.batch_stop_event.set()
+                    self._cancel_parallel_transfers()
+                if isinstance(error, DownloadCancelled) or (self.batch_stop_event.is_set() and not fatal):
+                    self._queue_update(index, state="not_run", reason=stop_reason, reason_code=stop_code)
+                else:
+                    counts["error"] += 1
+                    self._queue_update(index, state="error", reason=self._friendly_error(error), reason_code="")
+                    self.log(self.tr("download_failed", error=self._friendly_error(error)))
+            else:
+                state, reason = value
+                counts["done" if state == "done" else "skipped"] += 1
+                self._queue_update(index, state=state, reason=reason, reason_code="existing" if state == "skip_existing" else "")
+            with self.batch_lock:
+                self.batch_completed += 1
+            self._update_parallel_progress()
 
         try:
-            download_position = 0
-
-            for raw_position, queue_index in enumerate(active_indices):
-                self._wait_if_paused()
-
-                with self.queue_lock:
-                    if not (0 <= queue_index < len(self.queue_items)):
-                        continue
-                    item = dict(self.queue_items[queue_index])
-
-                if item.get("removed"):
-                    continue
-
-                if item.get("state") in {
-                    "skip_duplicate",
-                    "skip_existing",
-                }:
-                    continue
-
-                download_position += 1
-
-                with self.queue_lock:
-                    total_jobs = sum(
-                        1
-                        for idx in active_indices
-                        if (
-                            0 <= idx < len(self.queue_items)
-                            and not self.queue_items[idx].get("removed")
-                            and self.queue_items[idx].get("state")
-                            not in {"skip_duplicate", "skip_existing"}
-                        )
-                    )
-
-                position = download_position
-                self.current_batch_total = total_jobs
-
-                url = item["url"]
-                self.current_queue_index = queue_index
-                self.current_batch_position = position
-                self.current_runtime_skip_state = None
-                self.current_runtime_skip_reason = ""
-                self._reset_speed_estimator()
-
-                self._queue_update(
-                    queue_index,
-                    state="extracting",
-                    reason="",
-                    reason_code="",
-                )
-
-                with self.queue_lock:
-                    prefetched_title = self.queue_items[queue_index].get("title")
-
-                if prefetched_title:
-                    self._set_current_video_text(
-                        self.tr(
-                            "current_video",
-                            title=prefetched_title,
-                        )
-                    )
-                else:
-                    self._set_current_video_text(
-                        self.tr("current_video_preparing")
-                    )
-
-                self._request_queue_focus(queue_index)
-
-                config = self._get_active_config()
-                folder = config["folder"]
-                quality = config["quality"]
-                container = config["container"]
-                auth_browser = config["auth_browser"]
-                cookie_file = config["cookie_file"]
-                connections = int(config["connections"])
-
-                quality_text = (
-                    f"{quality}p"
-                    if quality != "Best"
-                    else self.tr("best")
-                )
-                self.current_quality_text = quality_text
-                self.current_container_text = container.upper()
-
-                if connections > 1:
-                    self.log(
-                        self.tr(
-                            "parallel_log",
-                            connections=connections,
-                        )
-                    )
-                else:
-                    self.log(self.tr("parallel_native"))
-
-                if auth_browser not in {"none", "cookie_file"}:
-                    self.log(
-                        self.tr(
-                            "cookie_browser_log",
-                            browser=auth_browser.title(),
-                        )
-                    )
-
-                self._set_progress_ui(
-                    percent=0,
-                    text="0%",
-                )
-
-                self.set_status(
-                    self.tr(
-                        "downloading_n",
-                        index=position,
-                        total=total_jobs,
-                        quality=quality_text,
-                        container=container.upper(),
-                    )
-                )
-
-                self.log(f"\n=== [{position}/{total_jobs}] {url} ===")
-
-                try:
-                    archive_before = len(self.job_download_archive)
-
-                    self._download_url(
-                        url,
-                        folder,
-                        quality,
-                        container,
-                        auth_browser,
-                        cookie_file,
-                        connections,
-                    )
-
-                    archive_after = len(self.job_download_archive)
-
-                    if self.current_runtime_skip_state:
-                        skipped += 1
-                        self._queue_update(
-                            queue_index,
-                            state=self.current_runtime_skip_state,
-                            reason=self.current_runtime_skip_reason,
-                            reason_code=(
-                                "existing"
-                                if self.current_runtime_skip_state == "skip_existing"
-                                else ""
-                            ),
-                        )
-                    elif archive_after == archive_before:
-                        skipped += 1
-                        self._queue_update(
-                            queue_index,
-                            state="skip_existing",
-                            reason_code="existing",
-                        )
-                        with self.queue_lock:
-                            title = self.queue_items[queue_index].get("title") or url
-                        self.log(
-                            self.tr(
-                                "skip_duplicate",
-                                title=title,
-                            )
-                        )
-                    else:
-                        successes += 1
-                        self._queue_update(
-                            queue_index,
-                            state="done",
-                            reason="",
-                            reason_code="",
-                        )
-                        self.log(self.tr("done"))
-
-                except Exception as exc:
-                    failures += 1
-                    friendly_error = self._friendly_error(exc)
-
-                    self._queue_update(
-                        queue_index,
-                        state="error",
-                        reason=friendly_error,
-                        reason_code="",
-                    )
-                    self.log(self.tr("download_failed", error=exc))
-
-                    if self._looks_like_page_reload(exc):
-                        stopped_for_page_reload = True
-                        self._mark_remaining_not_run(
-                            active_indices,
-                            raw_position + 1,
-                            "stopped_reload",
-                        )
-
-                        self.log(self.tr("page_reload_log"))
-                        self.set_status(self.tr("page_reload_title"))
-
-                        self.after(
-                            0,
-                            messagebox.showwarning,
-                            self.tr("page_reload_title"),
-                            self.tr("page_reload_failed"),
-                        )
-                        break
-
-                    if self._looks_like_cookie_error(exc) or isinstance(exc, BrowserCookieError):
-                        stopped_for_cookie_error = True
-                        self._mark_remaining_not_run(
-                            active_indices,
-                            position,
-                            "stopped_cookie",
-                        )
-
-                        browser_label = (
-                            self.tr("auth_cookie_file")
-                            if auth_browser == "cookie_file"
-                            else auth_browser.title()
-                        )
-                        self.set_status(self.tr("cookie_access_title"))
-                        self.after(
-                            0,
-                            messagebox.showerror,
-                            self.tr("cookie_access_title"),
-                            self.tr(
-                                "cookie_access_error",
-                                browser=browser_label,
-                                error=exc,
-                            ),
-                        )
-                        break
-
-                    if self._looks_like_antibot(exc):
-                        stopped_for_antibot = True
-                        self._mark_remaining_not_run(
-                            active_indices,
-                            position,
-                            "stopped_antibot",
-                        )
-
-                        self.log(self.tr("anti_bot_log"))
-                        self.set_status(
-                            self.tr(
-                                "batch_stopped_antibot",
-                                success=successes,
-                                failed=failures,
-                            )
-                        )
-
-                        if auth_browser == "none":
-                            popup_message = self.tr("anti_bot_no_auth")
-                        else:
-                            popup_message = self.tr(
-                                "anti_bot_with_auth",
-                                browser=auth_browser.title(),
-                            )
-
-                        self.after(
-                            0,
-                            messagebox.showwarning,
-                            self.tr("anti_bot_title"),
-                            popup_message,
-                        )
-                        break
-
-                if (
-                    position < total_jobs
-                    and not stopped_for_antibot
-                    and not stopped_for_cookie_error
-                    and not stopped_for_page_reload
-                ):
-                    delay = random.randint(5, 10)
-                    self.set_status(
-                        self.tr("waiting_between", seconds=delay)
-                    )
-
-                    for _ in range(delay * 10):
-                        self._wait_if_paused()
-                        time.sleep(0.1)
-
-            if skipped:
-                self.log(self.tr("skipped", count=skipped))
-
-            if (
-                not stopped_for_antibot
-                and not stopped_for_cookie_error
-                and not stopped_for_page_reload
-            ):
-                self.set_status(
-                    self.tr(
-                        "batch_done",
-                        success=successes,
-                        failed=failures,
-                        skipped=skipped,
-                    )
-                )
-
-                if failures == 0:
-                    self.after(
-                        0,
-                        messagebox.showinfo,
-                        self.tr("complete_title"),
-                        self.tr("complete_success", count=successes),
-                    )
-                else:
-                    self.after(
-                        0,
-                        messagebox.showwarning,
-                        self.tr("complete_title"),
-                        self.tr(
-                            "complete_partial",
-                            success=successes,
-                            failed=failures,
-                            skipped=skipped,
-                        ),
-                    )
-
+            run_download_pool(active_indices, limit, job, self.download_gate, self.batch_stop_event, result,
+                              eligible=self._parallel_job_eligible, next_delay=lambda: random.randint(5, 10))
         finally:
-            self._stop_aria2_watchdog()
-            self._kill_aria2_processes()
+            if self.batch_stop_event.is_set():
+                for index in active_indices:
+                    if self._parallel_job_eligible(index):
+                        self._queue_update(index, state="not_run", reason=stop_reason, reason_code=stop_code)
             self._resume_download_children()
-
-            self.current_queue_index = None
-            self.current_batch_position = 0
-            self.current_batch_total = 0
-            self.current_quality_text = ""
-            self.current_container_text = ""
-            self.current_runtime_skip_state = None
-            self.current_runtime_skip_reason = ""
-
             self.is_downloading = False
             self.is_paused = False
             self.download_gate.set()
+            self._queue_ui_action(self._finish_parallel_batch, counts, stop_reason)
 
-            self._set_current_video_text(
-                self.tr("current_video_none")
-            )
-            self.after(0, self._set_download_buttons, True)
-            self.after(0, self._set_config_enabled, True)
-            self.after(0, self._set_pause_enabled, False)
-            self.after(
-                0,
-                self.pause_btn.configure,
-                {"text": self.tr("pause")},
-            )
-            self.after(0, self._update_queue_summary)
+    def _download_worker(self, active_indices):
+        if self.batch_stop_event.is_set():
+            return
+        self._parallel_download_worker(active_indices)
 
 
 if __name__ == "__main__":

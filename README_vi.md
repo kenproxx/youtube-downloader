@@ -281,6 +281,28 @@ không còn bị ghi hàng loạt vào cột Lý do trước khi download bắt 
 Bước lấy tên ban đầu chỉ lấy metadata. Nếu không lấy được tên trước, ứng dụng
 ghi lý do vào dòng tương ứng nhưng vẫn cho downloader chính thử tải video đó.
 
+## Tải nhiều video đồng thời
+
+Trong tab **Nhiều video**, chọn **Video đồng thời** từ **1 đến 8** trước khi
+bắt đầu. Mặc định là **1** và ứng dụng nhớ lựa chọn này. Đây là số video xử lý
+cùng lúc; **số kết nối** vẫn là giới hạn kết nối/fragment cho từng video.
+
+Mỗi video có phiên yt-dlp, bộ đo tiến độ, archive và watchdog aria2 riêng. Hàng
+đợi hiển thị trạng thái, tiến độ từng video; phần Progress hiển thị tiến độ lô
+và tổng tốc độ tải. **Pause/Resume** áp dụng toàn bộ video đang chạy. Số video
+đồng thời bị khóa đến khi hết lô; các cấu hình được phép đổi lúc Pause áp dụng
+cho video tiếp theo.
+
+Có thể xóa video đang chờ, không xóa video đang xử lý. Các video có tên file
+đầu ra trùng nhau được xử lý lần lượt để tránh cùng ghi một file. Lỗi thông
+thường của một video không ngăn các video khác. Lỗi đăng nhập, chống bot hoặc
+player lặp lại sẽ dừng cấp việc mới; các lượt đang chạy dừng ở điểm kiểm tra
+hủy tiếp theo, còn aria2 được dừng ngay. Mỗi worker nghỉ 5–10 giây trước khi
+nhận video kế tiếp, không chặn worker khác. Mỗi phiên dùng bản sao cookies.txt
+tạm riêng để không cùng ghi lại file cookie của người dùng.
+
+Xem [chi tiết triển khai và kiểm chứng](docs/concurrent-videos.md).
+
 ## Tải nhiều video
 
 Trong tab **Tải nhiều video**, bạn có thể nhập URL theo các cách sau.
