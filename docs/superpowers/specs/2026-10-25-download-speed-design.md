@@ -34,4 +34,4 @@ Giữ Python/Tkinter, yt-dlp, FFmpeg và bản đóng gói Windows. Không thêm
 
 Build .exe cần máy Windows. Kiểm tra tải YouTube thật phụ thuộc mạng/CDN và khả năng xác thực trong phiên chạy; báo riêng phần chưa chạy. Chi tiết công thức giới hạn, cấu trúc test và số lượt benchmark do bước lập kế hoạch quyết định theo hành vi aria2 thực tế.
 
-Chưa triển khai mã sản phẩm. Thiết kế này cần người dùng duyệt trước khi lập kế hoạch và triển khai.
+Người dùng đã duyệt thiết kế và kế hoạch, chọn triển khai trực tiếp trong phiên ngày 2026-10-25.

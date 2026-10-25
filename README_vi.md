@@ -346,6 +346,25 @@ manifest HLS/DASH; các loại này nên dùng native concurrent fragments.
 Tăng số luồng không phải lúc nào cũng tăng tốc. Nếu một kết nối đã dùng gần hết
 băng thông Internet thì chuyển từ 8 lên 16 có thể không nhanh hơn.
 
+
+### Số kết nối theo kích thước file
+
+Lựa chọn số kết nối là **giới hạn trên cho từng file**, không phải số kết nối
+luôn được mở. Với HTTP/HTTPS có kích thước chính xác, file dưới 2 MiB dùng một
+kết nối aria2; file lớn hơn dùng tối đa một kết nối cho mỗi MiB nguyên và không
+vượt lựa chọn của bạn. Nếu chỉ có kích thước ước lượng hoặc chưa biết kích thước,
+aria2 giữ giới hạn đã chọn và tự phân chia vùng tải. File video và audio được
+xét riêng. Cơ chế này dùng metadata sẵn có từ yt-dlp, không gửi thêm yêu cầu dò
+kích thước.
+
+DASH/HLS tiếp tục tải fragment song song bằng yt-dlp. Bộ lập lịch chia phần và
+timeout của aria2 được giữ nguyên. Tiến độ aria2 được đọc ngay khi phát sinh để
+watchdog nhận biết lượt tải vẫn đang hoạt động.
+
+Xem [kết quả đo và cách kiểm thử](docs/download-speed-benchmark.md). Mô phỏng cục
+bộ không chứng minh mức tăng tốc trên YouTube; nhiều kết nối không khắc phục
+được giới hạn băng thông, giới hạn CDN hoặc yêu cầu đăng nhập.
+
 ### Fallback nhanh khi aria2 bị treo/chờ lâu
 
 Từ v4.7, đường tăng tốc aria2 có thêm watchdog khi bắt đầu tải.

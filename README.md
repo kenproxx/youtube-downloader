@@ -350,6 +350,24 @@ for HLS/DASH manifest downloads; native concurrent fragments are used there inst
 More connections do not always mean more speed. If one connection already saturates
 your internet connection, 8 or 16 may provide little or no additional benefit.
 
+### File-size-aware connections
+
+The connection selector is an **upper limit per file**, not a promise that all
+connections will be opened. For direct HTTP/HTTPS files with an exact size,
+files below 2 MiB use one aria2 connection; larger files use at most one
+connection per whole MiB, capped by your selection. Unknown or estimated sizes
+keep the selected limit and let aria2 schedule the ranges. Video and audio files
+are considered separately. This uses metadata already supplied by yt-dlp and
+adds no size-probing requests.
+
+DASH/HLS still use yt-dlp's native concurrent fragment downloader. The aria2
+piece scheduler and timeouts remain unchanged. Live aria2 output is processed
+as it arrives so the startup watchdog can recognize a healthy transfer.
+
+See [measured results and development checks](docs/download-speed-benchmark.md).
+Local simulations cannot establish a speedup on YouTube or overcome a saturated
+connection, CDN limits, or authentication requirements.
+
 ### Fast fallback when aria2 stalls
 
 Version 4.7 adds a startup watchdog for the aria2 acceleration path.
