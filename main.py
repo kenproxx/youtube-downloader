@@ -22,6 +22,77 @@ from yt_dlp.utils import DownloadError
 
 
 
+def aria2_connection_limit(requested: int, info_dict: dict) -> int:
+    """Avoid redundant connections; never use an estimated size as an exact one."""
+    size = info_dict.get("filesize")
+    if type(size) is not int or size <= 0:
+        return requested
+    mib = 1024 * 1024
+    if size < 2 * mib:
+        return 1
+    return min(requested, size // mib)
+
+
+def tune_aria2_command(cmd: list[str], info_dict: dict) -> tuple[list[str], int, int]:
+    """Cap direct HTTP connections without touching yt-dlp's transport options.
+
+    Parse only option positions before '--'; option values (especially headers)
+    and URLs must never be mistaken for switches. Last duplicate wins in aria2.
+    """
+    original = list(cmd)
+    if "--" not in cmd:
+        return original, 1, 1
+    end = cmd.index("--")
+    limits = {}
+    spans = []
+    value_options = {"--header", "--out", "--dir", "--load-cookies",
+                     "--save-cookies", "--all-proxy", "--interface",
+                     "--referer", "--user-agent", "-o", "-d", "-k", "-j"}
+    index = 1
+    while index < end:
+        token = cmd[index]
+        match = re.fullmatch(r"(-x|-s)(.*)|(--max-connection-per-server|--split)(?:=(.*))?", token)
+        if match:
+            flag = match.group(1) or match.group(3)
+            value = match.group(2) if match.group(1) else match.group(4)
+            stop = index + 1
+            if not value:
+                if stop >= end:
+                    return original, 1, 1
+                value = cmd[stop]
+                stop += 1
+            try:
+                limit = int(value)
+            except ValueError:
+                return original, 1, 1
+            if not 1 <= limit <= 16:
+                return original, 1, 1
+            limits["x" if flag in ("-x", "--max-connection-per-server") else "s"] = limit
+            spans.append((index, stop))
+            index = stop
+            continue
+        index += 1
+        if "=" not in token and index < end and (
+            token in value_options
+            or (token.startswith("--") and not cmd[index].startswith("-"))
+        ):
+            index += 1
+    if set(limits) != {"x", "s"}:
+        return original, 1, 1
+    requested = min(limits.values())
+    protocol = info_dict.get("protocol")
+    if (urlparse(info_dict.get("url") or "").scheme.lower() not in {"http", "https"}
+            or protocol not in (None, "http", "https")):
+        return original, requested, requested
+    effective = aria2_connection_limit(requested, info_dict)
+    if effective == requested:
+        return original, requested, effective
+    removed = {i for start, stop in spans for i in range(start, stop)}
+    options = [token for i, token in enumerate(cmd[:end]) if i not in removed]
+    return options + ["-x", str(effective), "-s", str(effective)] + cmd[end:], requested, effective
+
+
+
 APP_NAME = "YouTubeDownloader"
 APP_VERSION = "4.14.1 Portable"
 
@@ -60,6 +131,7 @@ CONNECTION_VALUES = ["1", "2", "4", "8", "16"]
 
 TRANSLATIONS = {
     "vi": {
+        "aria2_connections_adjusted": "Điều chỉnh kết nối theo kích thước file: {requested} → {effective}.",
         "window_title": "YouTube Downloader",
         "config": "Cấu hình",
         "quality": "Chất lượng:",
@@ -301,6 +373,7 @@ TRANSLATIONS = {
         ),
     },
     "en": {
+        "aria2_connections_adjusted": "Connections adjusted for file size: {requested} → {effective}.",
         "window_title": "YouTube Downloader",
         "config": "Settings",
         "quality": "Quality:",
@@ -2721,14 +2794,13 @@ class DownloaderApp(tk.Tk):
         Start the watchdog only after extraction is complete and aria2 is
         actually about to launch.
         """
-        connections = 1
-        try:
-            if "-x" in cmd:
-                connections = int(
-                    cmd[cmd.index("-x") + 1]
-                )
-        except (ValueError, IndexError, TypeError):
-            connections = 1
+        cmd, requested, connections = tune_aria2_command(cmd, info_dict)
+        if connections != requested:
+            self.log(self.tr(
+                "aria2_connections_adjusted",
+                requested=requested,
+                effective=connections,
+            ))
 
         self._start_aria2_watchdog(connections)
 
